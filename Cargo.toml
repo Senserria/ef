@@ -1,0 +1,13 @@
+[package]
+name = "ef"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+fs2 = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+dirs = "6"
