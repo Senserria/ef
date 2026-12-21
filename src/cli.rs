@@ -12,8 +12,8 @@ ef - 文件/文件夹加密工具（输出单个 .ef 文件）
 用法:
   ef -g                         生成本机密钥对
   ef -a <公钥文件>              把对方公钥保存到本机
-  ef -e -f <文件>   [-k <公钥>] 加密文件
-  ef -e -F <文件夹> [-k <公钥>] 加密文件夹
+  ef -e -f <文件>   [-k <公钥>] [-z] [-l <等级>] 加密文件
+  ef -e -F <文件夹> [-k <公钥>] [-z] [-l <等级>] 加密文件夹
   ef -d -f <x.ef>               解密
   ef -i <x.ef>                  查看内部目录树（含大小、创建时间）
 
@@ -23,6 +23,8 @@ ef - 文件/文件夹加密工具（输出单个 .ef 文件）
   -f  指定文件      -F  指定文件夹
   -i  提取文件信息  -g  生成密钥对
   -a  保存公钥      -k  同时为指定公钥加密（文件路径或 -a 保存过的名字）
+  -z  压缩后再加密（流式 zlib，需 -e 配合）
+  -l  压缩等级 0-9（默认 3，仅 -z 时生效）
   -o  输出目录（默认当前目录，附加选项）
   -h  显示帮助
 ";
@@ -34,6 +36,8 @@ pub(crate) struct Args {
     pub(crate) del: bool,
     pub(crate) gen_key: bool,
     pub(crate) help: bool,
+    pub(crate) zip: bool,
+    pub(crate) level: u32,
     pub(crate) file: Option<String>,
     pub(crate) dir: Option<String>,
     pub(crate) info: Option<String>,
@@ -50,7 +54,7 @@ pub(crate) fn need(it: &mut impl Iterator<Item = String>, flag: &str) -> Res<Str
 }
 
 pub(crate) fn parse_args() -> Res<Args> {
-    let mut a = Args::default();
+    let mut a = Args { level: 3, ..Default::default() };
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -58,6 +62,7 @@ pub(crate) fn parse_args() -> Res<Args> {
             "-d" => a.dec = true,
             "-D" => a.del = true,
             "-g" => a.gen_key = true,
+            "-z" => a.zip = true,
             "-h" | "--help" => a.help = true,
             "-f" => a.file = Some(need(&mut it, &arg)?),
             "-F" => a.dir = Some(need(&mut it, &arg)?),
@@ -65,6 +70,14 @@ pub(crate) fn parse_args() -> Res<Args> {
             "-a" => a.add = Some(need(&mut it, &arg)?),
             "-k" => a.key = Some(need(&mut it, &arg)?),
             "-o" => a.out = Some(need(&mut it, &arg)?),
+            "-l" => {
+                let v = need(&mut it, &arg)?;
+                let lv: u32 = v.parse().map_err(|_| format!("-l 压缩等级必须是 0-9 的整数: {}", v))?;
+                if lv > 9 {
+                    return bail("-l 压缩等级必须在 0-9 之间");
+                }
+                a.level = lv;
+            }
             _ => return bail(format!("未知参数: {}（使用 -h 查看帮助）", arg)),
         }
     }
@@ -95,8 +108,8 @@ pub(crate) fn run() -> Res<()> {
     }
     if a.enc {
         return match (&a.file, &a.dir) {
-            (Some(f), None) => cmd_encrypt(f, a.key.as_deref(), &out_dir, a.del, false),
-            (None, Some(d)) => cmd_encrypt(d, a.key.as_deref(), &out_dir, a.del, true),
+            (Some(f), None) => cmd_encrypt(f, a.key.as_deref(), &out_dir, a.del, false, a.zip, a.level),
+            (None, Some(d)) => cmd_encrypt(d, a.key.as_deref(), &out_dir, a.del, true, a.zip, a.level),
             _ => bail("加密需要且只能指定 -f <文件> 或 -F <文件夹> 之一"),
         };
     }

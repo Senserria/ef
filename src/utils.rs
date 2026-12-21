@@ -13,6 +13,7 @@ use crate::error::{bail, Res};
 
 
 pub(crate) const MAGIC: &[u8; 4] = b"EFv1";
+pub(crate) const MAGIC_Z: &[u8; 4] = b"EFv2"; // 压缩后再加密的格式
 pub(crate) const CHUNK: usize = 1 << 20; // 每个加密块 1 MiB
 pub(crate) const TAG: u64 = 16;
 pub(crate) const STANZA: usize = 92; // 临时公钥32 + nonce12 + 封装后的文件密钥48
@@ -95,7 +96,7 @@ pub(crate) fn is_ef(p: &Path) -> bool {
     File::open(p)
         .and_then(|mut f| f.read_exact(&mut b))
         .is_ok()
-        && &b == MAGIC
+        && (&b == MAGIC || &b == MAGIC_Z)
 }
 
 pub(crate) fn check_space(dir: &Path, need: u64) -> Res<()> {

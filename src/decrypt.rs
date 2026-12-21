@@ -6,9 +6,10 @@ use std::{
     time::{Duration,  UNIX_EPOCH},
 };
 use chacha20poly1305::{aead::{Aead, KeyInit, }, ChaCha20Poly1305, Key, Nonce};
+use flate2::read::ZlibDecoder;
 
 use crate::error::{bail,  AppError,  Res};
-use crate::utils::{STANZA,MAGIC,KEY_MISMATCH,human,TAG,progress,check_space,to_hex,rand_bytes};
+use crate::utils::{STANZA,MAGIC,MAGIC_Z,KEY_MISMATCH,human,TAG,progress,check_space,to_hex,rand_bytes};
 use crate::crypto::{ subkey, unwrap_fk,open_chunk,n_threads};
 use crate::keys::{load_local_sk};
 use crate::fsutil::check_writable_dir;
@@ -18,14 +19,19 @@ pub(crate) struct Header {
     pub(crate) meta_nonce: [u8; 12],
     pub(crate) meta_ct: Vec<u8>,
     pub(crate) data_off: u64,
+    pub(crate) compressed: bool,
 }
 
 pub(crate) fn read_header<Rd: Read>(r: &mut Rd, file_len: u64) -> Res<Header> {
     let mut m = [0u8; 4];
     r.read_exact(&mut m).map_err(|_| "不是有效的 ef 文件")?;
-    if &m != MAGIC {
+    let compressed = if &m == MAGIC {
+        false
+    } else if &m == MAGIC_Z {
+        true
+    } else {
         return bail("不是有效的 ef 文件");
-    }
+    };
     let mut prefix = [0u8; 4];
     r.read_exact(&mut prefix)?;
     let mut n = [0u8; 1];
@@ -50,7 +56,7 @@ pub(crate) fn read_header<Rd: Read>(r: &mut Rd, file_len: u64) -> Res<Header> {
     let mut meta_ct = vec![0u8; (ml - 12) as usize];
     r.read_exact(&mut meta_ct).map_err(|_| "ef 文件头损坏")?;
     let data_off = 4 + 4 + 1 + n[0] as u64 * STANZA as u64 + 4 + ml;
-    Ok(Header { prefix, stanzas, meta_nonce, meta_ct, data_off })
+    Ok(Header { prefix, stanzas, meta_nonce, meta_ct, data_off, compressed })
 }
 
 pub(crate) struct Opened {
@@ -59,6 +65,7 @@ pub(crate) struct Opened {
     pub(crate) fk: [u8; 32],
     pub(crate) payload_len: u64,
     pub(crate) chunk: usize,
+    pub(crate) orig_len: u64,
     pub(crate) tree: String,
     pub(crate) file_len: u64,
 }
@@ -82,14 +89,33 @@ pub(crate) fn open_ef(path: &Path) -> Res<Opened> {
     if chunk == 0 || chunk > (1 << 26) || payload_len == 0 {
         return bail("文件已损坏");
     }
-    let tree = String::from_utf8_lossy(&pt[12..]).into_owned();
-    Ok(Opened { reader, hdr, fk, payload_len, chunk, tree, file_len })
+    let (orig_len, tree_off) = if hdr.compressed {
+        if pt.len() < 20 {
+            return bail("文件已损坏");
+        }
+        let ol = u64::from_le_bytes(pt[12..20].try_into().unwrap());
+        (ol, 20)
+    } else {
+        (payload_len, 12)
+    };
+    let tree = String::from_utf8_lossy(&pt[tree_off..]).into_owned();
+    Ok(Opened { reader, hdr, fk, payload_len, chunk, orig_len, tree, file_len })
 }
 
 pub(crate) fn cmd_info(path: &str) -> Res<()> {
     let o = open_ef(Path::new(path))?;
     print!("{}", o.tree);
     println!("加密后文件大小: {}", human(o.file_len));
+    if o.hdr.compressed {
+        let ratio = if o.orig_len > 0 {
+            o.payload_len as f64 / o.orig_len as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!("压缩: 是（原始数据 {}，压缩后 {}，{:.1}%）", human(o.orig_len), human(o.payload_len), ratio);
+    } else {
+        println!("压缩: 否");
+    }
     Ok(())
 }
 
@@ -249,6 +275,7 @@ pub(crate) fn unpack<Rd: Read>(r: &mut Rd, tmp: &Path, out: &Path) -> Res<String
 
 pub(crate) fn run_extract(o: Opened, tmp: &Path, out_dir: &Path) -> Res<String> {
     let ck = subkey(&o.fk, b"ef-v1-content");
+    let compressed = o.hdr.compressed;
     let mut dr = DecReader {
         f: o.reader,
         cipher: ChaCha20Poly1305::new(Key::from_slice(&ck)),
@@ -260,12 +287,24 @@ pub(crate) fn run_extract(o: Opened, tmp: &Path, out_dir: &Path) -> Res<String> 
         pos: 0,
         threads: n_threads(),
     };
-    let top = unpack(&mut dr, tmp, out_dir)?;
-    // 确认没有多余数据，同时强制校验剩余的所有块
-    let mut b = [0u8; 1];
-    if dr.read(&mut b)? != 0 {
-        return bail("归档格式错误（存在多余数据）");
-    }
+    let top = if compressed {
+        let mut zr = ZlibDecoder::new(dr);
+        let top = unpack(&mut zr, tmp, out_dir)?;
+        // 确认没有多余数据，同时强制校验剩余的块与 zlib 校验和
+        let mut b = [0u8; 1];
+        if zr.read(&mut b)? != 0 {
+            return bail("归档格式错误（存在多余数据）");
+        }
+        top
+    } else {
+        let top = unpack(&mut dr, tmp, out_dir)?;
+        // 确认没有多余数据，同时强制校验剩余的所有块
+        let mut b = [0u8; 1];
+        if dr.read(&mut b)? != 0 {
+            return bail("归档格式错误（存在多余数据）");
+        }
+        top
+    };
     eprintln!();
     Ok(top)
 }
@@ -277,7 +316,7 @@ pub(crate) fn cmd_decrypt(src: &str, out_dir: &Path, delete: bool) -> Res<()> {
     if o.hdr.data_off + o.payload_len + chunks * TAG != o.file_len {
         return bail("文件已损坏或不完整");
     }
-    check_space(out_dir, o.payload_len + (1 << 20))?;
+    check_space(out_dir, o.orig_len + (1 << 20))?;
 
     let tmp = out_dir.join(format!(".ef-tmp-{}", to_hex(&rand_bytes::<6>())));
     fs::create_dir(&tmp)?;
